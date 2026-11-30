@@ -13,6 +13,9 @@ import UserNotifications
     private var registeredSignature: String?
     private var registeredAt = Date.distantPast
     private var registering = false
+    private let badgeUpdates = NotificationBadgeQueue { count in
+        try? await UNUserNotificationCenter.current().setBadgeCount(count)
+    }
     private var owner = UserDefaults.standard.string(forKey: "quizBadgeOwner")
     private let installationID: String
     private var environment: String {
@@ -101,12 +104,17 @@ import UserNotifications
         Task { await updateLocalBadge(store) }
     }
 
+    func quizSaved(_ store: QuizStore) async {
+        await updateLocalBadge(store)
+    }
+
     private func updateLocalBadge(_ store: QuizStore) async {
-        if !enabled || !store.isSignedIn || store.isDemo || store.isReviewAccount { await clearLocalBadge(); return }
-        // Keep an incoming server badge until a fresh snapshot confirms today's state.
-        guard store.hasCheckedTodaysQuiz || store.todaysQuiz != nil else { return }
-        let count = store.todaysQuiz.map { $0.completed ? 0 : 1 } ?? 0
-        try? await UNUserNotificationCenter.current().setBadgeCount(count)
+        await badgeUpdates.update {
+            if !self.enabled || !store.isSignedIn || store.isDemo || store.isReviewAccount { return 0 }
+            // Preserve an incoming badge until today's state is known.
+            guard store.hasCheckedTodaysQuiz || store.todaysQuiz != nil else { return nil }
+            return store.todaysQuiz.map { $0.isFullyAnswered ? 0 : 1 } ?? 0
+        }
     }
 
     func receivedPush() async {
@@ -124,7 +132,9 @@ import UserNotifications
         Task { await clearLocalBadge() }
     }
 
-    private func clearLocalBadge() async { try? await UNUserNotificationCenter.current().setBadgeCount(0) }
+    private func clearLocalBadge() async {
+        await badgeUpdates.update { 0 }
+    }
 }
 
 final class QuizAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {

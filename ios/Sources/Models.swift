@@ -30,6 +30,7 @@ struct DailyQuiz: Codable, Identifiable {
     var questions: [QuizQuestion]
     var feedback: QuizFeedback? = nil
     var answeredCount: Int { questions.filter { $0.answer != nil }.count }
+    var isFullyAnswered: Bool { completed && questions.count == 5 && answeredCount == 5 }
 }
 struct QuizStreak: Codable { var current: Int; var longest: Int; var completedDays: Int }
 struct QuizSnapshot: Codable {

@@ -23,6 +23,7 @@ private struct ServerFailure: Decodable { let error: String }
     var lastRefreshed: Date?
     private var session: Session?
     private var refreshInProgress = false
+    private var snapshotRevision = 0
     private var checkedQuizDay: String?
     private let keychainService = "com.00quiz.app.session"
     var isReviewAccount: Bool { session?.isReview == true }
@@ -77,10 +78,14 @@ private struct ServerFailure: Decodable { let error: String }
     func refresh() async {
         guard isSignedIn, !isDemo, !refreshInProgress else { return }
         refreshInProgress = true
+        let revision = snapshotRevision
         if !hasCheckedTodaysQuiz { notice = nil }
         defer { refreshInProgress = false }
         do {
             let state: QuizSnapshot = try await request("v1/snapshot")
+            // A refresh begun before the final answer must not restore an
+            // unfinished snapshot (and its badge) after that answer is saved.
+            guard revision == snapshotRevision else { return }
             snapshot = state; checkedQuizDay = state.today; lastRefreshed = .now; notice = nil; persist()
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
@@ -122,7 +127,9 @@ private struct ServerFailure: Decodable { let error: String }
         }
         do {
             let state: QuizSnapshot = try await request("v1/quizzes/\(packID)/answers", method: "POST", payload: ["questionIndex": questionIndex, "choiceIndex": choiceIndex])
-            snapshot = state; lastRefreshed = .now; notice = nil; persist()
+            snapshotRevision += 1
+            snapshot = state; checkedQuizDay = state.today; lastRefreshed = .now; notice = nil; persist()
+            await QuizBadgeNotifications.shared.quizSaved(self)
         } catch {
             if (error as? QuizError)?.status == 409 { await refresh() }
             throw error
