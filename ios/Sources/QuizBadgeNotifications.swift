@@ -18,6 +18,13 @@ import UserNotifications
     }
     private var owner = UserDefaults.standard.string(forKey: "quizBadgeOwner")
     private let installationID: String
+    private var reminderEnabled: Bool { UserDefaults.standard.bool(forKey: "reminderEnabled") }
+    private var reminder: [String: Any]? {
+        guard reminderEnabled else { return nil }
+        return ["hour": UserDefaults.standard.object(forKey: "reminderHour") as? Int ?? 8,
+                "minute": UserDefaults.standard.object(forKey: "reminderMinute") as? Int ?? 0,
+                "timeZone": TimeZone.current.identifier]
+    }
     private var environment: String {
         Bundle.main.object(forInfoDictionaryKey: "QuizPushEnvironment") as? String ?? "development"
     }
@@ -63,30 +70,44 @@ import UserNotifications
             await clearLocalBadge(); return
         }
         if let owner, owner != account { reset() }
-        if enabled {
+        if enabled || reminderEnabled {
             let settings = await UNUserNotificationCenter.current().notificationSettings()
             guard store.accountID == account else { return }
-            if settings.badgeSetting != .enabled {
+            if enabled && settings.badgeSetting != .enabled {
                 enabled = false
                 UserDefaults.standard.set(false, forKey: "quizBadgeEnabled")
                 registeredSignature = nil
                 errorText = "Badges are off in Settings."
-            } else { UIApplication.shared.registerForRemoteNotifications() }
+            }
+            if reminderEnabled && settings.alertSetting != .enabled {
+                UserDefaults.standard.set(false, forKey: "reminderEnabled")
+                registeredSignature = nil
+                errorText = "Allow alerts for 00Quiz in Settings to use a morning reminder."
+            }
+            if enabled || reminderEnabled {
+                if owner == nil { owner = account; UserDefaults.standard.set(account, forKey: "quizBadgeOwner") }
+                UIApplication.shared.registerForRemoteNotifications()
+            }
         }
         await updateLocalBadge(store)
         guard let token, owner == account, !registering else { return }
-        let signature = "\(account)-\(token)-\(enabled)-\(environment)"
+        let reminder = self.reminder
+        let reminderSignature = reminder.map { "\($0["hour"]!):\($0["minute"]!)-\($0["timeZone"]!)" } ?? "off"
+        let signature = "\(account)-\(token)-\(enabled)-\(environment)-\(reminderSignature)"
         guard signature != registeredSignature || Date.now.timeIntervalSince(registeredAt) > 12 * 3600 else { return }
         registering = true; defer { registering = false }
         do {
-            try await store.setQuizBadgeDevice(installationID: installationID, token: token, environment: environment, enabled: enabled)
+            try await store.setQuizBadgeDevice(installationID: installationID, token: token, environment: environment, enabled: enabled, reminder: reminder)
             guard store.accountID == account else { return }
             registeredSignature = signature; registeredAt = .now
+            // Migrate the old repeating local reminder only after the server
+            // has accepted this device's conditional reminder configuration.
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["daily-quiz"])
             errorText = nil
         } catch is CancellationError {
         } catch {
-            errorText = enabled ? "Could not connect quiz badges. We’ll retry when the app is active."
-                : "Badge turned off here. Open the app online to finish turning it off on the server."
+            errorText = enabled || reminderEnabled ? "Could not save notification settings. We’ll retry when the app is active."
+                : "Notifications turned off here. Open the app online to finish turning them off on the server."
         }
     }
 
@@ -97,7 +118,7 @@ import UserNotifications
     }
 
     func didFailRegistration() {
-        if enabled { errorText = "Could not connect to Apple notifications. We’ll retry when the app is active." }
+        if enabled || reminderEnabled { errorText = "Could not connect to Apple notifications. We’ll retry when the app is active." }
     }
 
     func quizChanged(_ store: QuizStore) {
@@ -105,7 +126,12 @@ import UserNotifications
     }
 
     func quizSaved(_ store: QuizStore) async {
+        // Await the OS badge update as part of saving the final answer.
         await updateLocalBadge(store)
+        if store.todaysQuiz?.isFullyAnswered == true {
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["daily-quiz"])
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["daily-quiz", "00quiz-reminder-\(store.localDay)"])
+        }
     }
 
     private func updateLocalBadge(_ store: QuizStore) async {
@@ -117,6 +143,14 @@ import UserNotifications
         }
     }
 
+    func shouldPresentReminder() async -> Bool {
+        guard let store else { return true }
+        guard store.isSignedIn, !store.isDemo else { return false }
+        if store.todaysQuiz?.isFullyAnswered == true { return false }
+        await store.refresh()
+        return store.todaysQuiz?.isFullyAnswered != true
+    }
+
     func receivedPush() async {
         guard let store else { if !enabled { await clearLocalBadge() }; return }
         await store.refresh()
@@ -125,6 +159,8 @@ import UserNotifications
 
     func reset() {
         enabled = false; owner = nil; registeredSignature = nil
+        UserDefaults.standard.set(false, forKey: "reminderEnabled")
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["daily-quiz"])
         UserDefaults.standard.removeObject(forKey: "quizBadgeEnabled")
         UserDefaults.standard.removeObject(forKey: "quizBadgeOwner")
         token = nil
@@ -150,7 +186,13 @@ final class QuizAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        if notification.request.identifier == "daily-quiz" { completionHandler([.banner, .sound]); return }
+        if notification.request.identifier == "daily-quiz" || notification.request.content.userInfo["quizReminder"] as? Bool == true {
+            Task { @MainActor in
+                let show = await QuizBadgeNotifications.shared.shouldPresentReminder()
+                completionHandler(show ? [.banner, .sound] : [])
+            }
+            return
+        }
         // Foreground pushes reconcile with the server so a queued pending push
         // cannot restore the badge after this device has completed the quiz.
         Task { @MainActor in await QuizBadgeNotifications.shared.receivedPush(); completionHandler([]) }

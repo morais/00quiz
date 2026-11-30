@@ -180,9 +180,10 @@ private struct ServerFailure: Decodable { let error: String }
         }
         clearLocalSession()
     }
-    func setQuizBadgeDevice(installationID: String, token: String, environment: String, enabled: Bool) async throws {
+    func setQuizBadgeDevice(installationID: String, token: String, environment: String, enabled: Bool, reminder: [String: Any]?) async throws {
         let _: [String: Bool] = try await request("v1/account/quiz-badge-device", method: "PUT", payload: [
-            "installationId": installationID, "deviceToken": token, "environment": environment, "enabled": enabled
+            "installationId": installationID, "deviceToken": token, "environment": environment, "enabled": enabled,
+            "reminder": reminder as Any? ?? NSNull()
         ])
     }
     func deleteAccount(identityToken: String, authorizationCode: String, rawNonce: String) async throws {

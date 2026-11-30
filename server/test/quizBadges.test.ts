@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { publishPack, submitAnswer, updatePreferences, type Env } from "../src/api";
 import { issueCredential, sha256Hex, type Principal } from "../src/auth";
-import { deliverQuizBadges, nextQuizDay, pendingQuizBadge, QuizBadgeDelivery, routeQuizBadgeDevice } from "../src/quizBadges";
+import { deliverQuizBadges, nextQuizDay, pendingQuizBadge, QuizBadgeDelivery, reminderIsDue, routeQuizBadgeDevice } from "../src/quizBadges";
 import worker from "../src/index";
 import { migratedD1 } from "./d1";
 const now = new Date("2026-11-27T12:00:00Z"), origin = "https://api.example.com";
@@ -111,5 +111,48 @@ describe("optional quiz badges", () => {
     const second = lane.fetch(new Request("https://badge.internal/sync", { method: "POST", body: "one" }));
     release(); await Promise.all([first, second]); expect(sent.map(p => p.badge)).toEqual([1, 0]);
     await deliverQuizBadges(env, "one", new Date("2026-11-28T00:01Z")); expect(sent.map(p => p.badge)).toEqual([1, 0, 1]);
+  });
+
+  it.each([0, 1, 2, 3, 4, 5])("sends the scheduled reminder with %i answers, skipping only all five regardless of score", async answered => {
+    const { env, principal, db } = await setup(); const quiz = await pack(env);
+    await routeQuizBadgeDevice(request(false, { reminder: { hour: 12, minute: 0, timeZone: "UTC" } }), env, principal);
+    db.prepare("UPDATE quiz_badge_devices SET reminder_updated_at = '2026-11-26T10:00:00Z'").run();
+    for (let i = 0; i < answered; i++) await submitAnswer(env, "one", quiz.id, { questionIndex: i, choiceIndex: answered === 5 ? 3 : 0 }, now);
+    const { fetcher } = pushes(); await deliverQuizBadges(env, "one", now);
+    const alerts = fetcher.mock.calls.filter(([, input]) => JSON.parse(String(input?.body)).aps.alert);
+    expect(alerts).toHaveLength(answered === 5 ? 0 : 1);
+    expect(db.prepare("SELECT last_reminder_day FROM quiz_badge_devices").get()).toMatchObject({ last_reminder_day: "2026-11-27" });
+    await deliverQuizBadges(env, "one", now);
+    expect(fetcher.mock.calls.filter(([, input]) => JSON.parse(String(input?.body)).aps.alert)).toHaveLength(alerts.length);
+    if (alerts.length) {
+      const headers = new Headers(alerts[0][1]?.headers);
+      expect(headers.get("apns-expiration")).toBe("0");
+      expect(JSON.parse(String(alerts[0][1]?.body)).aps.badge).toBeUndefined();
+    }
+  });
+
+  it("keeps reminders independent of badges, preserves legacy registrations and disables reminders explicitly", async () => {
+    const { env, principal, db } = await setup();
+    const reminder = { hour: 12, minute: 0, timeZone: "UTC" };
+    await routeQuizBadgeDevice(request(false, { reminder }), env, principal);
+    db.prepare("UPDATE quiz_badge_devices SET reminder_updated_at = '2026-11-26T10:00:00Z'").run();
+    const { fetcher } = pushes();
+    // No quiz exists: this is not proof of completion, so still remind.
+    await deliverQuizBadges(env, "one", now);
+    expect(fetcher.mock.calls.some(([, input]) => JSON.parse(String(input?.body)).aps.alert)).toBe(true);
+    expect(db.prepare("SELECT enabled, reminder_hour FROM quiz_badge_devices").get()).toMatchObject({ enabled: 0, reminder_hour: 12 });
+    await routeQuizBadgeDevice(request(true), env, principal);
+    expect(db.prepare("SELECT reminder_hour, last_reminder_day FROM quiz_badge_devices").get()).toMatchObject({ reminder_hour: 12, last_reminder_day: "2026-11-27" });
+    await routeQuizBadgeDevice(request(true, { reminder: null }), env, principal);
+    expect(db.prepare("SELECT enabled, reminder_hour FROM quiz_badge_devices").get()).toMatchObject({ enabled: 1, reminder_hour: null });
+  });
+
+  it("uses the reminder's local timezone, never sends early, and avoids retroactive alerts or double sends", () => {
+    const config = { reminder_hour: 7, reminder_minute: 0, reminder_time_zone: "America/New_York", reminder_updated_at: "2026-10-31T08:00:00Z", last_reminder_day: null };
+    expect(reminderIsDue(config, new Date("2026-11-01T11:59Z"))).toBe(false);
+    expect(reminderIsDue(config, new Date("2026-11-01T12:00Z"))).toBe(true);
+    expect(reminderIsDue({ ...config, last_reminder_day: "2026-11-01" }, new Date("2026-11-01T12:01Z"))).toBe(false);
+    expect(reminderIsDue({ ...config, reminder_updated_at: "2026-11-01T12:01Z" }, new Date("2026-11-01T12:02Z"))).toBe(false);
+    expect(reminderIsDue(config, new Date("2026-11-01T12:15Z"))).toBe(false);
   });
 });

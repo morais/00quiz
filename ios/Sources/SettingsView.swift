@@ -230,17 +230,19 @@ struct ReminderView: View {
     @State private var selection = Date()
     @State private var errorText: String?
     @State private var saving = false
+    @State private var notifications = QuizBadgeNotifications.shared
     var body: some View {
         Form {
             Section {
                 Toggle("Remind me each morning", isOn: $enabled)
                 if enabled { DatePicker("Time", selection: $selection, displayedComponents: .hourAndMinute) }
-            } footer: { Text("A gentle nudge to check in with your curiosity. The reminder follows this iPhone’s local time and does not confirm that an agent has delivered a quiz.") }
+            } footer: { Text("A gentle nudge at this device’s local time. Skipped when all five of today’s questions are already answered, whatever your score. The reminder does not confirm that an agent has delivered a quiz. Delivery needs an internet connection.") }
             if let errorText { Section { Text(errorText).foregroundStyle(.secondary) } }
-            if store.isDemo { Text("Reminders are disabled in demo mode.").foregroundStyle(.secondary) }
+            if let error = notifications.errorText { Section { Text(error).foregroundStyle(.secondary) } }
+            if store.isDemo || store.isReviewAccount { Text("Reminders are disabled in sample accounts.").foregroundStyle(.secondary) }
         }
         .navigationTitle("Morning reminder")
-        .disabled(store.isDemo || saving)
+        .disabled(store.isDemo || store.isReviewAccount || saving)
         .onAppear { selection = Calendar.current.date(bySettingHour: hour, minute: minute, second: 0, of: .now) ?? .now }
         .onChange(of: enabled) { _, _ in Task { await schedule() } }
         .onChange(of: selection) { _, _ in Task { await schedule() } }
@@ -249,8 +251,8 @@ struct ReminderView: View {
         guard !store.isDemo, !saving else { return }
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ["daily-quiz"])
-        guard enabled else { return }
         saving = true; defer { saving = false }
+        guard enabled else { await notifications.synchronize(store); return }
         do {
             guard try await center.requestAuthorization(options: [.alert, .sound]) else {
                 enabled = false; errorText = "Notifications are off. Enable them for 00Quiz in iPhone Settings to use a reminder."; return
@@ -260,11 +262,7 @@ struct ReminderView: View {
             }
             let components = Calendar.current.dateComponents([.hour, .minute], from: selection)
             hour = components.hour ?? 8; minute = components.minute ?? 0
-            let content = UNMutableNotificationContent()
-            content.title = "A little more curious?"
-            content.body = "Take a moment for your daily five in 00Quiz."
-            content.sound = .default
-            try await center.add(UNNotificationRequest(identifier: "daily-quiz", content: content, trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: true)))
+            await notifications.synchronize(store)
             errorText = nil
         } catch { enabled = false; errorText = error.localizedDescription }
     }

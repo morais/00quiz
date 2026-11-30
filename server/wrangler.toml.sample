@@ -69,7 +69,7 @@ namespace_id = "23003"
 # Daily sweep of expired OAuth flows, codes, and credentials. Workers Free
 # allows five crons per account; Paid allows 250.
 [triggers]
-crons = ["17 4 * * *", "*/5 * * * *"]
+crons = ["17 4 * * *", "* * * * *"]
 
 [[durable_objects.bindings]]
 name = "QUIZ_BADGES"

@@ -58,7 +58,7 @@ export async function deleteAccount(req: Request, env: Env, principal: Principal
     return json({ error: "Could not verify and revoke Apple sign-in. Please try again." }, 502);
   }
   // Clear every opted-in installation before deleting its registration.
-  await env.DB.prepare("UPDATE quiz_badge_devices SET enabled = 0, revision = ? WHERE tenant_id = ?")
+  await env.DB.prepare("UPDATE quiz_badge_devices SET enabled = 0, reminder_hour = NULL, reminder_minute = NULL, reminder_time_zone = NULL, revision = ? WHERE tenant_id = ?")
     .bind(crypto.randomUUID(), tenant.id).run();
   await notifyQuizBadge(env, tenant.id);
   await env.DB.batch([
