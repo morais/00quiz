@@ -13,8 +13,9 @@ import UserNotifications
     private var registeredSignature: String?
     private var registeredAt = Date.distantPast
     private var registering = false
-    private let badgeUpdates = NotificationBadgeQueue { count in
-        try? await UNUserNotificationCenter.current().setBadgeCount(count)
+    private var requestedAppleRegistration = false
+    private let badgeUpdates = NotificationBadgeQueue { count, completion in
+        UNUserNotificationCenter.current().setBadgeCount(count) { _ in completion() }
     }
     private var owner = UserDefaults.standard.string(forKey: "quizBadgeOwner")
     private let installationID: String
@@ -54,7 +55,7 @@ import UserNotifications
                 UserDefaults.standard.set(account, forKey: "quizBadgeOwner")
                 enabled = true
                 UserDefaults.standard.set(true, forKey: "quizBadgeEnabled")
-                UIApplication.shared.registerForRemoteNotifications()
+                registerWithAppleIfNeeded()
             } catch { errorText = error.localizedDescription; return }
         } else {
             enabled = false
@@ -67,7 +68,7 @@ import UserNotifications
     func synchronize(_ store: QuizStore) async {
         self.store = store
         guard store.isSignedIn, !store.isDemo, !store.isReviewAccount, let account = store.accountID else {
-            await clearLocalBadge(); return
+            clearLocalBadge(); return
         }
         if let owner, owner != account { reset() }
         if enabled || reminderEnabled {
@@ -86,10 +87,10 @@ import UserNotifications
             }
             if enabled || reminderEnabled {
                 if owner == nil { owner = account; UserDefaults.standard.set(account, forKey: "quizBadgeOwner") }
-                UIApplication.shared.registerForRemoteNotifications()
+                registerWithAppleIfNeeded()
             }
         }
-        await updateLocalBadge(store)
+        updateLocalBadge(store)
         guard let token, owner == account, !registering else { return }
         let reminder = self.reminder
         let reminderSignature = reminder.map { "\($0["hour"]!):\($0["minute"]!)-\($0["timeZone"]!)" } ?? "off"
@@ -112,30 +113,42 @@ import UserNotifications
     }
 
     func didRegister(_ data: Data) {
+        requestedAppleRegistration = true
         token = data.map { String(format: "%02x", $0) }.joined()
         UserDefaults.standard.set(token, forKey: "quizBadgeToken")
         if let store { Task { await synchronize(store) } }
     }
 
     func didFailRegistration() {
+        requestedAppleRegistration = false
         if enabled || reminderEnabled { errorText = "Could not connect to Apple notifications. We’ll retry when the app is active." }
     }
 
-    func quizChanged(_ store: QuizStore) {
-        Task { await updateLocalBadge(store) }
+    private func registerWithAppleIfNeeded() {
+        // didRegister synchronizes our backend. Requesting Apple registration
+        // again from that synchronization would recursively trigger didRegister.
+        guard !requestedAppleRegistration else { return }
+        requestedAppleRegistration = true
+        UIApplication.shared.registerForRemoteNotifications()
     }
 
-    func quizSaved(_ store: QuizStore) async {
-        // Await the OS badge update as part of saving the final answer.
-        await updateLocalBadge(store)
+    func quizChanged(_ store: QuizStore) {
+        updateLocalBadge(store)
+    }
+
+    func quizSaved(_ store: QuizStore) {
+        // Request the clear now, without keeping the saved answer busy while
+        // the notification service responds (or fails to respond).
+        updateLocalBadge(store)
         if store.todaysQuiz?.isFullyAnswered == true {
             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["daily-quiz"])
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["daily-quiz", "00quiz-reminder-\(store.localDay)"])
         }
     }
 
-    private func updateLocalBadge(_ store: QuizStore) async {
-        await badgeUpdates.update {
+    private func updateLocalBadge(_ store: QuizStore) {
+        badgeUpdates.update { [weak self, weak store] in
+            guard let self, let store else { return nil }
             if !self.enabled || !store.isSignedIn || store.isDemo || store.isReviewAccount { return 0 }
             // Preserve an incoming badge until today's state is known.
             guard store.hasCheckedTodaysQuiz || store.todaysQuiz != nil else { return nil }
@@ -152,24 +165,25 @@ import UserNotifications
     }
 
     func receivedPush() async {
-        guard let store else { if !enabled { await clearLocalBadge() }; return }
+        guard let store else { if !enabled { clearLocalBadge() }; return }
         await store.refresh()
-        await updateLocalBadge(store)
+        updateLocalBadge(store)
     }
 
     func reset() {
         enabled = false; owner = nil; registeredSignature = nil
+        requestedAppleRegistration = false
         UserDefaults.standard.set(false, forKey: "reminderEnabled")
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["daily-quiz"])
         UserDefaults.standard.removeObject(forKey: "quizBadgeEnabled")
         UserDefaults.standard.removeObject(forKey: "quizBadgeOwner")
         token = nil
         UserDefaults.standard.removeObject(forKey: "quizBadgeToken")
-        Task { await clearLocalBadge() }
+        clearLocalBadge()
     }
 
-    private func clearLocalBadge() async {
-        await badgeUpdates.update { 0 }
+    private func clearLocalBadge() {
+        badgeUpdates.update { 0 }
     }
 }
 

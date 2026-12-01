@@ -129,7 +129,7 @@ private struct ServerFailure: Decodable { let error: String }
             let state: QuizSnapshot = try await request("v1/quizzes/\(packID)/answers", method: "POST", payload: ["questionIndex": questionIndex, "choiceIndex": choiceIndex])
             snapshotRevision += 1
             snapshot = state; checkedQuizDay = state.today; lastRefreshed = .now; notice = nil; persist()
-            await QuizBadgeNotifications.shared.quizSaved(self)
+            QuizBadgeNotifications.shared.quizSaved(self)
         } catch {
             if (error as? QuizError)?.status == 409 { await refresh() }
             throw error

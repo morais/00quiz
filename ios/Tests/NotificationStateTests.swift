@@ -15,24 +15,43 @@ import Foundation
         quiz.score = 0
         precondition(quiz.isFullyAnswered, "Completion depends on all five answers, not score")
 
-        var value = 1, writes: [Int] = [], started = false
-        var resume: CheckedContinuation<Void, Never>?
-        let queue = NotificationBadgeQueue { count in
-            if count == 1 {
-                started = true
-                await withCheckedContinuation { resume = $0 }
-            }
+        var value = 1, writes: [Int] = []
+        var completions: [NotificationBadgeQueue.Completion] = []
+        let queue = NotificationBadgeQueue(timeout: .milliseconds(20)) { count, completion in
             writes.append(count)
+            completions.append(completion)
         }
-        let first = Task { await queue.update { value } }
-        while !started { await Task.yield() }
+        queue.update { value }
+        precondition(writes == [1], "Requesting a badge must return even if Apple never calls back")
+        queue.update { value }
+        precondition(writes == [1], "Coalesce an identical request already in flight")
         value = 0
-        let clear = Task { await queue.update { value } }
-        resume?.resume()
-        await first.value; await clear.value
-        precondition(writes == [1, 0], "The final clear must finish after any older pending write")
-        await queue.update { nil }
-        precondition(writes == [1, 0], "Unknown state must preserve the incoming server badge")
-        print("PASS: all-five completion and serialized, awaited badge clearing")
+        queue.update { value }
+        precondition(writes == [1, 0], "Completion must request a clear immediately, despite a stuck pending-badge callback")
+        completions[1]()
+        completions[0]()
+        await eventually { writes.count == 3 }
+        precondition(writes == [1, 0, 0], "Reapply the clear if an old pending badge finishes late")
+        completions[2]()
+        await Task.yield()
+        queue.update { nil }
+        precondition(writes == [1, 0, 0], "Unknown state must preserve the incoming server badge")
+
+        let beforeRetry = writes.count
+        value = 1
+        queue.update { value }
+        // Deliberately never invoke this callback. The next refresh can retry.
+        try? await Task.sleep(for: .milliseconds(60))
+        queue.update { value }
+        precondition(writes.count == beforeRetry + 2, "A missing callback must not stall future badge updates")
+        print("PASS: all-five completion; nonblocking badge writes; immediate clear; late-callback correction; stalled-callback recovery")
+    }
+
+    @MainActor private static func eventually(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while !condition() {
+            precondition(ContinuousClock.now < deadline, "Timed out waiting for badge callback processing")
+            await Task.yield()
+        }
     }
 }
